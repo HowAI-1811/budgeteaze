@@ -54,6 +54,7 @@ import {
   Legend
 } from 'recharts';
 import { cn } from './lib/utils';
+import { addMissingRecurringEntries, getLedgerTransactions } from './lib/ledger';
 import { Transaction, TransactionType, Subscription, SubscriptionStatus, BillingCycle, CreditCard, CardTransaction, CardNetwork } from './types';
 import { auth } from './lib/firebase';
 import { loadFromCloud, saveToCloud, saveToCloudDebounced, BudgetData } from './lib/sync';
@@ -61,7 +62,6 @@ import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebas
 import type { User } from 'firebase/auth';
 import { Cloud, CloudOff, Loader2 } from 'lucide-react';
 import {
-  SUBSCRIPTIONS_STORAGE_KEY,
   loadSubscriptions,
   saveSubscriptions,
   createSubscription,
@@ -87,6 +87,7 @@ import {
   getUtilization,
   getAvailableCredit,
   getDaysUntilDue,
+  getUnappliedMonthlyCardPurchases,
   sanitizeCreditCard,
   sanitizeCardTransaction,
   type CreditCardInput,
@@ -242,6 +243,7 @@ const sanitizeTransaction = (value: unknown): Transaction | null => {
     category: typeof t.category === 'string' ? t.category : undefined,
     isRecurring: typeof t.isRecurring === 'boolean' ? t.isRecurring : false,
     recurringId: typeof t.recurringId === 'string' ? t.recurringId : undefined,
+    accountType: t.accountType === 'credit_card' ? t.accountType : undefined,
     paid: typeof t.paid === 'boolean' ? t.paid : false,
     notes: typeof t.notes === 'string' ? t.notes : undefined,
   };
@@ -350,6 +352,14 @@ export default function App() {
   // true after downloading from cloud — skips one auto-sync run to avoid re-upload
   const justSyncedFromCloud = useRef(false);
 
+  const restoreLedger = (data: BudgetData) => {
+    const entries = addMissingRecurringEntries(
+      data.transactions || [], data.subscriptions || [], currentDate, data.creditCards || [],
+    );
+    setTransactions(entries);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+  };
+
   // Restore a previously-signed-in session on app load
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -368,14 +378,13 @@ export default function App() {
           if (cloudData && cloudData.updatedAt && cloudData.updatedAt > localTimestamp) {
             // Cloud is newer — download it
             justSyncedFromCloud.current = true;
-            setTransactions(cloudData.transactions || []);
+            restoreLedger(cloudData);
             setCategories(cloudData.categories || []);
             setSubscriptions(cloudData.subscriptions || []);
             setCreditCards(cloudData.creditCards || []);
             setCardTransactions(cloudData.cardTransactions || []);
             setBankAccounts(cloudData.bankAccounts || []);
             setBankTransactions(cloudData.bankTransactions || []);
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudData.transactions || []));
             localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(cloudData.categories || []));
             saveSubscriptions(cloudData.subscriptions || []);
             saveCreditCards(cloudData.creditCards || []);
@@ -458,7 +467,6 @@ export default function App() {
     setCardTransactions(prev => [...prev, createCardTransaction(input)]);
   };
   // Records a payment: reduces the card balance and logs a negative charge.
-  // Does not create a ledger transaction — card payments are entered manually in the Ledger.
   const logCardPayment = (cardId: string, amount: number, date: string) => {
     addCardTransaction({
       cardId,
@@ -477,26 +485,56 @@ export default function App() {
     );
   };
 
-  // Live (non-tombstoned) subscriptions — what every view and the injection
-  // logic should operate on. The raw `subscriptions` array is only for
-  // persistence + the recurring-effect guard below.
   const visibleSubscriptions = useMemo(
     () => subscriptions.filter(isLiveSubscription),
     [subscriptions],
   );
 
-  // All subscription ids ever created (incl. tombstones). Used to stop the
-  // legacy recurring-injection effect from treating subscription-generated
-  // transactions as manual recurring series.
-  const subscriptionIds = useMemo(
-    () => new Set(subscriptions.map(s => s.id)),
-    [subscriptions],
+  const ledgerTransactions = useMemo(
+    () => getLedgerTransactions(transactions, subscriptions, creditCards),
+    [transactions, subscriptions, creditCards],
   );
 
   const activeSubscriptions = useMemo(
     () => visibleSubscriptions.filter(s => s.status === 'active'),
     [visibleSubscriptions],
   );
+
+  // Roll this calendar month's card-linked subscription purchases into each
+  // card's opening balance. Each card stores the applied subscription/month
+  // keys, so refreshes, syncs, and React StrictMode cannot add them twice.
+  const purchaseMonthKey = format(new Date(), 'yyyy-MM');
+  useEffect(() => {
+    const purchaseMonth = parseISO(`${purchaseMonthKey}-01`);
+
+    setCreditCards(prev => {
+      let changed = false;
+      const next = prev.map(card => {
+        if (!isLive(card)) return card;
+
+        const purchases = getUnappliedMonthlyCardPurchases(
+          card,
+          subscriptions,
+          purchaseMonth,
+        );
+        if (purchases.length === 0) return card;
+
+        changed = true;
+        return touchCreditCard(card, {
+          balance: card.balance + purchases.reduce(
+            (sum, purchase) => sum + purchase.subscription.amount,
+            0,
+          ),
+          appliedPurchaseKeys: [
+            ...(card.appliedPurchaseKeys ?? []),
+            ...purchases.map(purchase => purchase.key),
+          ],
+        });
+      });
+
+      return changed ? next : prev;
+    });
+  }, [purchaseMonthKey, subscriptions]);
 
   const subscriptionMonthlyTotal = useMemo(
     () => activeSubscriptions.reduce((sum, s) => sum + getMonthlyEquivalent(s), 0),
@@ -509,103 +547,21 @@ export default function App() {
     }
   }, [currentDate, editingTransaction]);
 
-  // Recurring Transaction Logic: Auto-populate for current month if missing.
-  // IMPORTANT: Only depends on currentDate — NOT transactions.length.
-  // Using the functional updater form of setTransactions so we always read
-  // the latest state rather than a stale closure, which previously caused a
-  // race condition in React StrictMode that swallowed freshly added entries.
+  // Only opening a month or loading a budget should project recurring bills.
+  // Editing a subscription must not recreate a manually removed occurrence.
   useEffect(() => {
-    setTransactions(prev => {
-      const uniqueRecurringIds = Array.from(new Set(
-        prev
-          // Skip transactions owned by a subscription — those are injected by
-          // the dedicated subscription effect below, not cloned month-to-month.
-          .filter(t => t.isRecurring && t.recurringId && !subscriptionIds.has(t.recurringId))
-          .map(t => t.recurringId!)
-      ));
-
-      if (uniqueRecurringIds.length === 0) return prev;
-
-      const currentMonthStr = format(currentDate, 'yyyy-MM');
-      const existingInMonth = prev.filter(t => t.date.startsWith(currentMonthStr));
-
-      const missingRecurring = uniqueRecurringIds
-        .filter(rid => !existingInMonth.some(t => t.recurringId === rid))
-        .map(rid => {
-          const series = prev
-            .filter(t => t.recurringId === rid)
-            .sort((a, b) => parseISO(b.date).getTime() - parseISO(a.date).getTime());
-          return series[0];
-        });
-
-      if (missingRecurring.length === 0) return prev;
-
-      const newEntries = missingRecurring.map(template => {
-        const originalDate = parseISO(template.date);
-        const dayOfMonth = getDate(originalDate);
-        const targetDate = format(
-          new Date(currentDate.getFullYear(), currentDate.getMonth(), dayOfMonth),
-          'yyyy-MM-dd'
-        );
-        return { ...template, id: crypto.randomUUID(), date: targetDate, paid: false };
-      });
-
-      return [...prev, ...newEntries];
-    });
-  }, [currentDate, subscriptionIds]);
-
-  // Subscription auto-injection: for the viewed month, create a ledger
-  // transaction for each active subscription that bills this month and doesn't
-  // already have one. Mirrors the StrictMode-safe pattern above: functional
-  // updater + missing-check, so double-invocation can't duplicate entries.
-  useEffect(() => {
-    setTransactions(prev => {
-      const due = visibleSubscriptions.filter(sub =>
-        subscriptionBillsInMonth(sub, currentDate)
-      );
-      if (due.length === 0) return prev;
-
-      const currentMonthStr = format(currentDate, 'yyyy-MM');
-      const existingInMonth = prev.filter(t => t.date.startsWith(currentMonthStr));
-
-      const missing = due.filter(sub =>
-        !existingInMonth.some(t => t.recurringId === sub.id)
-      );
-      if (missing.length === 0) return prev;
-
-      const newEntries: Transaction[] = missing.map(sub => {
-        const billingDay = Math.min(sub.billingDay, 28);
-        const targetDate = format(
-          new Date(currentDate.getFullYear(), currentDate.getMonth(), billingDay),
-          'yyyy-MM-dd'
-        );
-        return {
-          id: crypto.randomUUID(),
-          description: sub.name,
-          amount: sub.amount,
-          type: 'debit' as const,
-          date: targetDate,
-          category: sub.category,
-          isRecurring: true,
-          recurringId: sub.id,
-          paid: false,
-          notes: sub.notes,
-        };
-      });
-
-      return [...prev, ...newEntries];
-    });
-  }, [currentDate, visibleSubscriptions]);
+    setTransactions(prev => addMissingRecurringEntries(prev, subscriptions, currentDate, creditCards));
+  }, [currentDate]);
 
   const monthStart = startOfMonth(currentDate);
   const monthEnd = endOfMonth(currentDate);
 
   const monthTransactions = useMemo(() => {
-    return transactions.filter(t => {
+    return ledgerTransactions.filter(t => {
       const tDate = parseISO(t.date);
       return isWithinInterval(tDate, { start: monthStart, end: monthEnd });
     });
-  }, [transactions, monthStart, monthEnd]);
+  }, [ledgerTransactions, monthStart, monthEnd]);
 
   const cycles = useMemo(() => {
     const firstCycle = monthTransactions.filter(t => {
@@ -758,15 +714,10 @@ export default function App() {
     );
   };
 
-  // Soft delete (tombstone) so the deletion can sync later. Optionally cascade
-  // to the ledger transactions this subscription generated.
-  const deleteSubscription = (id: string, deleteTransactions: boolean = false) => {
+  const deleteSubscription = (id: string) => {
     setSubscriptions(prev =>
       prev.map(s => (s.id === id ? tombstoneSubscription(s) : s))
     );
-    if (deleteTransactions) {
-      setTransactions(prev => prev.filter(t => t.recurringId !== id));
-    }
   };
 
   const changeSubscriptionStatus = (id: string, status: SubscriptionStatus) => {
@@ -896,13 +847,10 @@ export default function App() {
       );
 
       if (shouldReplace) {
-        // Set transactions directly — use a stable reference so the recurring
-        // useEffect (which runs on currentDate changes only) does not fire and
-        // double-add entries that were just imported.
         const deduped = Array.from(
           new Map(importedTransactions.map(t => [t.id, t])).values()
         );
-        setTransactions(deduped);
+        setTransactions(addMissingRecurringEntries(deduped, importedSubscriptions, currentDate, importedCreditCards));
         setCategories(importedCategories);
         setSubscriptions(importedSubscriptions);
         setCreditCards(importedCreditCards);
@@ -930,7 +878,7 @@ export default function App() {
     const previousDate = subMonths(currentDate, 1);
     const previousStart = startOfMonth(previousDate);
     const previousEnd = endOfMonth(previousDate);
-    const previousMonthTransactions = transactions.filter(t => {
+    const previousMonthTransactions = ledgerTransactions.filter(t => {
       const tDate = parseISO(t.date);
       return isWithinInterval(tDate, { start: previousStart, end: previousEnd });
     });
@@ -967,7 +915,7 @@ export default function App() {
       savingsRateDelta: previousIncome > 0 || totalIncome > 0 ? savingsRate - previousSavingsRate : null,
       transactions: transactionComparisons,
     };
-  }, [currentDate, monthTransactions, transactions, totalIncome, totalExpenses, totalBalance, savingsRate]);
+  }, [currentDate, monthTransactions, ledgerTransactions, totalIncome, totalExpenses, totalBalance, savingsRate]);
 
 
   // Dashboard Data Preparation
@@ -988,7 +936,7 @@ export default function App() {
       const d = subMonths(currentDate, i);
       const start = startOfMonth(d);
       const end = endOfMonth(d);
-      const periodTs = transactions.filter(t => isWithinInterval(parseISO(t.date), { start, end }));
+      const periodTs = ledgerTransactions.filter(t => isWithinInterval(parseISO(t.date), { start, end }));
       
       const income = periodTs.filter(t => t.type === 'credit').reduce((sum, t) => sum + t.amount, 0);
       const expenses = periodTs.filter(t => t.type === 'debit').reduce((sum, t) => sum + t.amount, 0);
@@ -1003,7 +951,7 @@ export default function App() {
     }
 
     return { pieData, trendData };
-  }, [monthTransactions, transactions, currentDate]);
+  }, [monthTransactions, ledgerTransactions, currentDate]);
 
   const handleSignIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -1023,14 +971,13 @@ export default function App() {
       if (cloudData && cloudData.updatedAt && cloudData.updatedAt > localTimestamp) {
         // Cloud is newer — load it
         justSyncedFromCloud.current = true;
-        setTransactions(cloudData.transactions || []);
+        restoreLedger(cloudData);
         setCategories(cloudData.categories || []);
         setSubscriptions(cloudData.subscriptions || []);
         setCreditCards(cloudData.creditCards || []);
         setCardTransactions(cloudData.cardTransactions || []);
             setBankAccounts(cloudData.bankAccounts || []);
             setBankTransactions(cloudData.bankTransactions || []);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudData.transactions || []));
         localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(cloudData.categories || []));
         saveSubscriptions(cloudData.subscriptions || []);
         saveCreditCards(cloudData.creditCards || []);
@@ -1113,7 +1060,7 @@ export default function App() {
       try {
         const cloudData = await loadFromCloud(currentUser.uid);
         if (cloudData) {
-          setTransactions(cloudData.transactions || []);
+          restoreLedger(cloudData);
           setCategories(cloudData.categories || []);
           setSubscriptions(cloudData.subscriptions || []);
           setCreditCards(cloudData.creditCards || []);
@@ -1121,7 +1068,6 @@ export default function App() {
             setBankAccounts(cloudData.bankAccounts || []);
             setBankTransactions(cloudData.bankTransactions || []);
           
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudData.transactions || []));
           localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(cloudData.categories || []));
           saveSubscriptions(cloudData.subscriptions || []);
           saveCreditCards(cloudData.creditCards || []);
@@ -1340,7 +1286,6 @@ export default function App() {
               onDelete={deleteTransaction}
               onTogglePaid={togglePaid}
               comparison={monthComparison}
-              subscriptionIds={subscriptionIds}
               headerBg="bg-slate-900"
               headerText="text-white"
             />
@@ -1351,7 +1296,6 @@ export default function App() {
               onDelete={deleteTransaction}
               onTogglePaid={togglePaid}
               comparison={monthComparison}
-              subscriptionIds={subscriptionIds}
               headerBg="bg-slate-100"
               headerText="text-slate-900"
               borderLeft
@@ -1480,13 +1424,16 @@ export default function App() {
           <div className="h-full overflow-y-auto animate-in fade-in duration-500">
             <CreditCardDashboard
               cards={visibleCreditCards}
+              subscriptions={visibleSubscriptions}
               cardTransactions={visibleCardTransactions}
               categories={categories}
+              currentDate={currentDate}
               onAddCard={addCreditCard}
               onUpdateCard={updateCreditCard}
               onDeleteCard={deleteCreditCard}
               onAddTransaction={addCardTransaction}
               onLogPayment={logCardPayment}
+              onManageSubscriptions={() => setActiveView('subscriptions')}
               embedded
             />
           </div>
@@ -1512,22 +1459,14 @@ export default function App() {
                      </tr>
                    </thead>
                    <tbody className="font-mono text-xs">
-                     {Array.from(new Set(transactions.filter(t => t.isRecurring && t.recurringId).map(t => t.recurringId))).map(rid => {
-                       const series = transactions.filter(t => t.recurringId === rid).sort((a,b) => parseISO(b.date).getTime() - parseISO(a.date).getTime());
+                     {Array.from(new Set(ledgerTransactions.filter(t => t.isRecurring && t.recurringId).map(t => t.recurringId))).map(rid => {
+                       const series = ledgerTransactions.filter(t => t.recurringId === rid).sort((a,b) => parseISO(b.date).getTime() - parseISO(a.date).getTime());
                        const latest = series[0];
-                       const isFromSubscription = !!rid && subscriptionIds.has(rid);
                        return (
                          <tr key={rid} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
                            <td className="p-4 text-slate-400">Day {getDate(parseISO(latest.date))}</td>
                            <td className="p-4 font-sans font-bold text-slate-900">
-                             <span className="flex items-center gap-2">
-                               {latest.description}
-                               {isFromSubscription && (
-                                 <span className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-violet-700">
-                                   <Repeat2 className="w-2.5 h-2.5" /> Subscription
-                                 </span>
-                               )}
-                             </span>
+                             {latest.description}
                            </td>
                            <td className="p-4 font-sans text-slate-500">{latest.category || '--'}</td>
                            <td className={cn("p-4 text-right font-bold", latest.type === 'credit' ? 'text-emerald-600' : 'text-slate-900')}>
@@ -1536,16 +1475,12 @@ export default function App() {
                            <td className="p-4 text-right space-x-2">
                              <button 
                                onClick={() => {
-                                 if (isFromSubscription) {
-                                   setActiveView('subscriptions');
-                                   return;
-                                 }
                                  setActiveView('ledger');
                                  editTransaction(latest);
                                }}
                                className="p-1 px-3 border border-slate-200 rounded text-blue-600 hover:bg-blue-50 transition-all font-sans font-bold text-[10px] uppercase"
                              >
-                               {isFromSubscription ? 'Manage Sub' : 'Edit Series'}
+                               Edit Series
                              </button>
                              <button 
                                onClick={() => {
@@ -1561,7 +1496,7 @@ export default function App() {
                          </tr>
                        );
                      })}
-                     {transactions.filter(t => t.isRecurring && t.recurringId).length === 0 && (
+                     {ledgerTransactions.filter(t => t.isRecurring && t.recurringId).length === 0 && (
                        <tr>
                          <td colSpan={5} className="p-12 text-center text-slate-400 italic font-serif">
                            No recurring templates defined yet. Mark an entry as "Recurring" in the ledger to start.
@@ -1577,11 +1512,13 @@ export default function App() {
           <SubscriptionsView
             subscriptions={visibleSubscriptions}
             categories={categories}
+            creditCards={visibleCreditCards}
             currentDate={currentDate}
             onAdd={addSubscription}
             onUpdate={updateSubscription}
             onDelete={deleteSubscription}
             onStatusChange={changeSubscriptionStatus}
+            onManageCards={() => setActiveView('creditCards')}
           />
         ) : (
           <div className="h-full overflow-y-auto p-8 animate-in slide-in-from-right duration-500">
@@ -1932,23 +1869,29 @@ const fmtDate = (iso?: string) => (iso ? format(parseISO(iso), 'MMM d') : '--');
 
 function CreditCardDashboard({
   cards,
+  subscriptions,
   cardTransactions,
   categories,
+  currentDate,
   onAddCard,
   onUpdateCard,
   onDeleteCard,
   onAddTransaction,
   onLogPayment,
+  onManageSubscriptions,
   embedded = false,
 }: {
   cards: CreditCard[];
+  subscriptions: Subscription[];
   cardTransactions: CardTransaction[];
   categories: string[];
+  currentDate: Date;
   onAddCard: (input: CreditCardInput) => void;
   onUpdateCard: (id: string, changes: Partial<CreditCard>) => void;
   onDeleteCard: (id: string) => void;
   onAddTransaction: (input: CardTransactionInput) => void;
   onLogPayment: (cardId: string, amount: number, date: string) => void;
+  onManageSubscriptions: () => void;
   embedded?: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(cards[0]?.id ?? null);
@@ -2053,6 +1996,11 @@ function CreditCardDashboard({
     setBalanceDraft(null);
   };
 
+  const subsForCard = selected
+    ? subscriptions.filter(s => s.cardId === selected.id && s.status === 'active')
+    : [];
+  const subsTotal = subsForCard.reduce((sum, s) => sum + getMonthlyEquivalent(s), 0);
+
   const cycleCharges = selected
     ? cardTransactions
         .filter(t => t.cardId === selected.id)
@@ -2072,8 +2020,14 @@ function CreditCardDashboard({
         <div className="flex items-end justify-between gap-6">
           <div>
             <h2 className="font-serif italic text-3xl tracking-tight text-slate-900 border-b-2 border-blue-600 inline-block mb-1">Card Dashboard</h2>
-            <p className="text-xs text-slate-500 font-medium">Track what's on each card — balance, limits, and charges.</p>
+            <p className="text-xs text-slate-500 font-medium">Track what's on each card — balance, subscriptions, and charges.</p>
           </div>
+          <button
+            onClick={onManageSubscriptions}
+            className="text-[11px] uppercase tracking-widest font-bold text-blue-600 hover:text-blue-800 transition-colors"
+          >
+            Manage Subscriptions →
+          </button>
         </div>
 
         {/* Selector pills */}
@@ -2123,7 +2077,7 @@ function CreditCardDashboard({
                   </button>
                   <button
                     onClick={() => {
-                      if (confirm(`Delete card "${selected.name}"?`)) {
+                      if (confirm(`Delete card "${selected.name}"? Its subscriptions and charges will remain but become unlinked.`)) {
                         onDeleteCard(selected.id);
                         setSelectedId(null);
                       }
@@ -2219,6 +2173,48 @@ function CreditCardDashboard({
                 />
               </div>
               <p className="text-[10px] text-slate-400 mt-1.5 font-mono">Limit ${formatMoney(selected.limit)}</p>
+            </div>
+
+            {/* Subscriptions this cycle */}
+            <div className="border border-slate-200 bg-white rounded-lg shadow-sm overflow-hidden">
+              <div className="flex justify-between items-center px-4 py-3 border-b border-slate-100">
+                <h3 className="text-[10px] uppercase font-bold tracking-widest text-slate-500">Subscriptions This Cycle</h3>
+                <span className="font-mono text-xs font-bold text-violet-600">${formatMoney(subsTotal)}/mo</span>
+              </div>
+              {subsForCard.length === 0 ? (
+                <p className="p-6 text-center text-xs text-slate-400 italic font-serif">
+                  No active subscriptions on this card. <button onClick={onManageSubscriptions} className="text-blue-600 not-italic font-bold hover:underline">Add one →</button>
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {subsForCard.map(sub => {
+                    const billsThisMonth = subscriptionBillsInMonth(sub, currentDate);
+                    const posted = billsThisMonth && currentDate.getDate() >= Math.min(sub.billingDay, 28);
+                    const statusLabel = !billsThisMonth ? 'Not this cycle' : posted ? 'Posted' : 'Upcoming';
+                    return (
+                      <li key={sub.id} className="flex items-center justify-between px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <span className="font-sans font-bold text-slate-900 text-xs">{sub.name}</span>
+                          <span className={cn(
+                            'inline-flex items-center rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider',
+                            !billsThisMonth
+                              ? 'border-slate-100 bg-slate-50 text-slate-400'
+                              : posted
+                                ? 'border-slate-200 bg-slate-50 text-slate-500'
+                                : 'border-blue-200 bg-blue-50 text-blue-700'
+                          )}>
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="font-mono text-xs font-bold text-slate-900">${formatMoney(sub.amount)}</span>
+                          <span className="font-mono text-[10px] text-slate-400 ml-2">day {sub.billingDay}</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
 
             {/* Ad hoc charges */}
@@ -2371,7 +2367,7 @@ function CreditCardDashboard({
               <h3 className="text-xs uppercase font-bold tracking-widest text-slate-500">Log Payment · {selected.name}</h3>
               <button onClick={() => setShowPaymentModal(false)} className="text-slate-400 hover:text-slate-700"><X className="w-4 h-4" /></button>
             </div>
-            <p className="text-[11px] text-slate-500">Reduces this card's balance. Enter your bill payment in the Split-Cycle Ledger separately.</p>
+            <p className="text-[11px] text-slate-500">This payment reduces the card balance. Enter it separately in the ledger if you want it included in your budget.</p>
             <div className="grid grid-cols-2 gap-4">
               <label className="flex flex-col gap-1">
                 <span className={labelClass}>Amount *</span>
@@ -2400,7 +2396,6 @@ function CyclePane({
   onDelete, 
   onTogglePaid,
   comparison,
-  subscriptionIds,
   headerBg,
   headerText,
   borderLeft = false
@@ -2411,7 +2406,6 @@ function CyclePane({
   onDelete: (id: string, cascade?: boolean) => void;
   onTogglePaid: (id: string) => void;
   comparison: MonthComparison;
-  subscriptionIds: Set<string>;
   headerBg: string;
   headerText: string;
   borderLeft?: boolean;
@@ -2471,11 +2465,7 @@ function CyclePane({
                     >
                       <td className="p-3 border-r border-slate-100 w-16">
                         <div className="flex items-center gap-1">
-                          {t.isRecurring && (
-                            t.recurringId && subscriptionIds.has(t.recurringId)
-                              ? <Repeat2 className="w-2.5 h-2.5 text-violet-500 shrink-0" />
-                              : <RefreshCw className="w-2.5 h-2.5 text-blue-500 shrink-0" />
-                          )}
+                          {t.isRecurring && <RefreshCw className="w-2.5 h-2.5 text-blue-500 shrink-0" />}
                           {format(parseISO(t.date), 'MM-dd')}
                         </div>
                       </td>
@@ -2594,6 +2584,7 @@ type SubscriptionFormState = {
   renewalDate: string;
   trialEndDate: string;
   autoCreateTransaction: boolean;
+  cardId: string;
   url: string;
   notes: string;
   color: string;
@@ -2610,6 +2601,7 @@ const emptySubscriptionForm = (): SubscriptionFormState => ({
   renewalDate: '',
   trialEndDate: '',
   autoCreateTransaction: true,
+  cardId: '',
   url: '',
   notes: '',
   color: SUBSCRIPTION_COLORS[0],
@@ -2618,19 +2610,23 @@ const emptySubscriptionForm = (): SubscriptionFormState => ({
 function SubscriptionsView({
   subscriptions,
   categories,
+  creditCards,
   currentDate,
   onAdd,
   onUpdate,
   onDelete,
   onStatusChange,
+  onManageCards,
 }: {
   subscriptions: Subscription[];
   categories: string[];
+  creditCards: CreditCard[];
   currentDate: Date;
   onAdd: (input: SubscriptionInput) => void;
   onUpdate: (id: string, changes: Partial<Subscription>) => void;
-  onDelete: (id: string, deleteTransactions?: boolean) => void;
+  onDelete: (id: string) => void;
   onStatusChange: (id: string, status: SubscriptionStatus) => void;
+  onManageCards: () => void;
 }) {
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -2658,6 +2654,7 @@ function SubscriptionsView({
       renewalDate: sub.renewalDate ? sub.renewalDate.slice(0, 10) : '',
       trialEndDate: sub.trialEndDate ? sub.trialEndDate.slice(0, 10) : '',
       autoCreateTransaction: sub.autoCreateTransaction,
+      cardId: sub.cardId || '',
       url: sub.url || '',
       notes: sub.notes || '',
       color: sub.color || SUBSCRIPTION_COLORS[0],
@@ -2683,6 +2680,7 @@ function SubscriptionsView({
       renewalDate: form.renewalDate || undefined,
       trialEndDate: form.trialEndDate || undefined,
       autoCreateTransaction: form.autoCreateTransaction,
+      cardId: form.cardId || undefined,
       url: form.url.trim() || undefined,
       notes: form.notes.trim() || undefined,
       color: form.color,
@@ -2731,7 +2729,7 @@ function SubscriptionsView({
         <div className="flex justify-between items-center">
           <div>
             <h2 className="font-serif italic text-3xl tracking-tight text-slate-900 border-b-2 border-blue-600 inline-block mb-1">Subscriptions</h2>
-            <p className="text-xs text-slate-500 font-medium">Track recurring services and auto-post their charges to the ledger.</p>
+            <p className="text-xs text-slate-500 font-medium">Track recurring costs and renewals separately from the ledger.</p>
           </div>
           <button
             onClick={() => { resetForm(); setShowForm(true); }}
@@ -2755,12 +2753,12 @@ function SubscriptionsView({
             <thead className="bg-slate-50 border-b border-slate-200">
               <tr className="text-left text-[10px] uppercase tracking-widest font-bold text-slate-500">
                 <th className="p-4">Service</th>
+                <th className="p-4">Card</th>
                 <th className="p-4">Category</th>
                 <th className="p-4 text-right">Amount</th>
                 <th className="p-4">Cycle</th>
                 <th className="p-4">Renewal Date</th>
                 <th className="p-4">Status</th>
-                <th className="p-4 text-center">Auto-Ledger</th>
                 <th className="p-4 text-right">Actions</th>
               </tr>
             </thead>
@@ -2776,6 +2774,7 @@ function SubscriptionsView({
                 .sort((a, b) => getMonthlyEquivalent(b) - getMonthlyEquivalent(a))
                 .map(sub => {
                   const isTrial = !!sub.trialEndDate && parseISO(sub.trialEndDate) > today;
+                  const linkedCard = sub.cardId ? creditCards.find(c => c.id === sub.cardId) : null;
                   return (
                     <tr key={sub.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
                       <td className="p-4">
@@ -2791,6 +2790,16 @@ function SubscriptionsView({
                             <span className="inline-flex items-center rounded-full border border-cyan-200 bg-cyan-50 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-cyan-700">Trial</span>
                           )}
                         </div>
+                      </td>
+                      <td className="p-4 font-sans text-xs">
+                        {linkedCard ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-bold text-slate-700">
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: linkedCard.color || '#334155' }} />
+                            {linkedCard.name}{linkedCard.last4 ? ` ••${linkedCard.last4}` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">--</span>
+                        )}
                       </td>
                       <td className="p-4 font-sans text-slate-500">{sub.category || '--'}</td>
                       <td className="p-4 text-right font-mono">
@@ -2808,11 +2817,6 @@ function SubscriptionsView({
                             : '--'}
                       </td>
                       <td className="p-4">{statusPill(sub.status)}</td>
-                      <td className="p-4 text-center">
-                        {sub.autoCreateTransaction
-                          ? <CheckCircle2 className="w-4 h-4 text-emerald-500 inline" />
-                          : <Circle className="w-4 h-4 text-slate-300 inline" />}
-                      </td>
                       <td className="p-4">
                         <div className="flex justify-end gap-1">
                           <button onClick={() => startEdit(sub)} className="p-1.5 text-slate-500 hover:text-blue-600 transition-colors" title="Edit">
@@ -2834,10 +2838,7 @@ function SubscriptionsView({
                           )}
                           <button
                             onClick={() => {
-                              const cascade = confirm(
-                                `Delete "${sub.name}"?\n\nOK = also remove its ledger transactions.\nCancel = keep this subscription.`
-                              );
-                              if (cascade) onDelete(sub.id, true);
+                              if (confirm(`Delete "${sub.name}"?`)) onDelete(sub.id);
                             }}
                             className="p-1.5 text-slate-500 hover:text-rose-900 transition-colors"
                             title="Delete subscription"
@@ -2892,6 +2893,25 @@ function SubscriptionsView({
                 </select>
               </label>
               <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase font-bold tracking-wider text-slate-500">Card</span>
+                {creditCards.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={onManageCards}
+                    className="border border-dashed border-slate-300 p-2 text-xs rounded text-left text-blue-600 hover:bg-blue-50 transition-colors"
+                  >
+                    Add a credit card first →
+                  </button>
+                ) : (
+                  <select value={form.cardId} onChange={e => setField('cardId', e.target.value)} className="border border-slate-200 p-2 text-xs rounded outline-none focus:bg-blue-50 focus:border-blue-500">
+                    <option value="">Not on a tracked card</option>
+                    {creditCards.map(c => (
+                      <option key={c.id} value={c.id}>{c.name}{c.last4 ? ` ••${c.last4}` : ''}</option>
+                    ))}
+                  </select>
+                )}
+              </label>
+              <label className="flex flex-col gap-1">
                 <span className="text-[10px] uppercase font-bold tracking-wider text-slate-500">Status</span>
                 <select value={form.status} onChange={e => setField('status', e.target.value as SubscriptionStatus)} className="border border-slate-200 p-2 text-xs rounded outline-none focus:bg-blue-50 focus:border-blue-500">
                   <option value="active">Active</option>
@@ -2936,16 +2956,16 @@ function SubscriptionsView({
                   ))}
                 </div>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <button
-                  type="button"
-                  onClick={() => setField('autoCreateTransaction', !form.autoCreateTransaction)}
-                  className={cn('w-9 h-5 rounded-full transition-colors relative', form.autoCreateTransaction ? 'bg-blue-600' : 'bg-slate-300')}
-                >
-                  <span className={cn('absolute top-0.5 w-4 h-4 bg-white rounded-full transition-all', form.autoCreateTransaction ? 'left-[18px]' : 'left-0.5')} />
-                </button>
-                <span className="text-[11px] font-semibold text-slate-600">Auto-post charges to ledger</span>
-              </label>
+              {form.cardId && (
+                <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={form.autoCreateTransaction}
+                    onChange={e => setField('autoCreateTransaction', e.target.checked)}
+                  />
+                  Automatically add charges to this card’s balance
+                </label>
+              )}
             </div>
 
             {form.billingDay && parseInt(form.billingDay, 10) > 28 && (

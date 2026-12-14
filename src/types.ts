@@ -9,6 +9,7 @@ export interface Transaction {
   category?: string;
   isRecurring?: boolean;
   recurringId?: string;
+  accountType?: 'credit_card'; // Legacy "Card?" marker retained for older budgets
   paid?: boolean;
   notes?: string;
 }
@@ -54,8 +55,9 @@ export interface Subscription extends SyncMeta {
   cancelledDate?: string; // ISO date — set when status → 'cancelled'
   trialEndDate?: string; // ISO date — free trial ends; charge begins after
 
-  // Ledger integration
-  autoCreateTransaction: boolean; // true → inject a Transaction each billing period
+  // Credit card linkage
+  cardId?: string; // FK → CreditCard.id; absent means not charged to a tracked card
+  autoCreateTransaction: boolean; // Legacy field name for automatically adding charges to the card balance
 
   // Optional metadata
   url?: string; // management/cancellation URL
@@ -68,7 +70,7 @@ export type CardNetwork = 'Visa' | 'Mastercard' | 'Amex' | 'Discover' | 'Other';
 /**
  * A tracked credit card. Distinct from the bill-pay `Transaction`s in the
  * ledger (those record the monthly external payment). A `CreditCard` models what
- * is *on* the card — its balance, limit, and the charges against
+ * is *on* the card — its balance, limit, and the charges/subscriptions against
  * it. `balance` is manually maintained for now (see spec §8).
  */
 export interface CreditCard extends SyncMeta {
@@ -83,6 +85,8 @@ export interface CreditCard extends SyncMeta {
   stmtCloseDate: string; // ISO date string
   apr?: number;
   color?: string; // optional hex for card visual
+  /** Subscription charge keys already rolled into `balance` (subscriptionId:yyyy-MM). */
+  appliedPurchaseKeys?: string[];
 }
 
 /** An ad hoc charge (or payment) recorded against a tracked card. */

@@ -115,7 +115,7 @@ export const getNextBillingDate = (
   return format(candidate, 'yyyy-MM-dd');
 };
 
-/** Whether a subscription should generate a ledger transaction for `month`. */
+/** Whether a subscription is due for an automatic card charge this month. */
 export const subscriptionBillsInMonth = (
   sub: Subscription,
   month: Date,
@@ -200,6 +200,7 @@ export const sanitizeSubscription = (value: unknown): Subscription | null => {
       typeof s.autoCreateTransaction === 'boolean'
         ? s.autoCreateTransaction
         : true,
+    cardId: isString(s.cardId) ? s.cardId : undefined,
     url: isString(s.url) ? s.url : undefined,
     notes: isString(s.notes) ? s.notes : undefined,
     color: isString(s.color) ? s.color : undefined,
